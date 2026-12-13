@@ -1,0 +1,7 @@
+{
+  "name": "DriveBoard - Tableau Blanc Interactif",
+  "description": "Tableau blanc interactif disposant les vignettes de documents Google Drive avec historique dynamique et voyage dans le temps.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+
