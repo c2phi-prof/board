@@ -62,6 +62,8 @@ export interface BoardSettings {
 
   // Google Drive
   autoScanOnAccess: boolean;
+  autoSaveToDrive: boolean;
+  driveAutoSaveConfirmed: boolean;
 }
 
 export const DEFAULT_SETTINGS: BoardSettings = {
@@ -88,35 +90,52 @@ export const DEFAULT_SETTINGS: BoardSettings = {
   showTimelineScrubber: true,
 
   autoScanOnAccess: true,
+  autoSaveToDrive: false,
+  driveAutoSaveConfirmed: false,
 };
 
 const SETTINGS_STORAGE_KEY = 'driveboard_v1_settings';
+
+export function normalizeBoardSettings(raw: unknown): BoardSettings {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ...DEFAULT_SETTINGS,
+      customBackground: { ...DEFAULT_BACKGROUND },
+    };
+  }
+  const parsed = raw as Partial<BoardSettings>;
+  const customBg = parsed?.customBackground || ({} as Partial<BackgroundSettings>);
+  const color =
+    !customBg.color || customBg.color === '#F6F7F9'
+      ? '#FAF8F2'
+      : customBg.color;
+  return {
+    ...DEFAULT_SETTINGS,
+    ...parsed,
+    snapGridSize: parsed.snapGridSize !== undefined ? parsed.snapGridSize : 20,
+    autoSaveToDrive: Boolean(parsed.autoSaveToDrive),
+    driveAutoSaveConfirmed: Boolean(parsed.driveAutoSaveConfirmed),
+    customBackground: {
+      ...DEFAULT_BACKGROUND,
+      ...customBg,
+      color,
+    },
+  };
+}
 
 export function loadBoardSettings(): BoardSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw);
-      const customBg = parsed?.customBackground || {};
-      const color =
-        !customBg.color || customBg.color === '#F6F7F9'
-          ? '#FAF8F2'
-          : customBg.color;
-      return {
-        ...DEFAULT_SETTINGS,
-        ...parsed,
-        snapGridSize: parsed.snapGridSize !== undefined ? parsed.snapGridSize : 20,
-        customBackground: {
-          ...DEFAULT_BACKGROUND,
-          ...customBg,
-          color,
-        },
-      };
+      return normalizeBoardSettings(JSON.parse(raw));
     }
   } catch {
     // fallback
   }
-  return DEFAULT_SETTINGS;
+  return {
+    ...DEFAULT_SETTINGS,
+    customBackground: { ...DEFAULT_BACKGROUND },
+  };
 }
 
 export function saveBoardSettings(settings: BoardSettings): void {

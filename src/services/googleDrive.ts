@@ -1,4 +1,5 @@
 import {
+  DRIVE_CONFIG_FILENAME,
   DriveFileItem,
   DriveFolderCandidate,
   DriveSourceType,
@@ -7,11 +8,21 @@ import {
 } from '../types/board';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
+const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 
 export class DriveAuthExpiredError extends Error {
   constructor(message = 'Session Google Drive expirée. Veuillez vous reconnecter.') {
     super(message);
     this.name = 'DriveAuthExpiredError';
+  }
+}
+
+export class DriveInsufficientScopeError extends Error {
+  constructor(
+    message = "Autorisation d'écriture Google Drive requise pour enregistrer le fichier JSON dans le répertoire en ligne."
+  ) {
+    super(message);
+    this.name = 'DriveInsufficientScopeError';
   }
 }
 
@@ -179,7 +190,8 @@ export async function discoverPlayFolders(
  */
 export async function scanDriveFolder(
   accessToken: string,
-  folderId: string
+  folderId: string,
+  options?: { includeConfigFile?: boolean }
 ): Promise<DriveFileItem[]> {
   const allFiles: DriveFileItem[] = [];
   let pageToken: string | undefined;
@@ -187,8 +199,8 @@ export async function scanDriveFolder(
   const fields =
     'nextPageToken,files(id,name,mimeType,thumbnailLink,iconLink,webViewLink,modifiedTime,size,owners(displayName,emailAddress,me),description,hasThumbnail,imageMediaMetadata)';
 
-  // Fetch up to 2 pages (200 files max for clean whiteboard performance)
-  for (let page = 0; page < 2; page++) {
+  // Fetch up to 5 pages (500 files max for clean whiteboard performance)
+  for (let page = 0; page < 5; page++) {
     const params = new URLSearchParams({
       q: `'${folderId}' in parents and trashed = false`,
       fields,
@@ -215,7 +227,129 @@ export async function scanDriveFolder(
     pageToken = res.nextPageToken;
   }
 
-  return allFiles;
+  if (options?.includeConfigFile) {
+    return allFiles;
+  }
+
+  const configNameLower = DRIVE_CONFIG_FILENAME.toLowerCase();
+  return allFiles.filter((file) => file.name.trim().toLowerCase() !== configNameLower);
+}
+
+export interface DriveFileMetadataResult extends DriveFileItem {
+  trashed?: boolean;
+}
+
+/**
+ * Fetch fresh metadata (including live thumbnailLink / cover image) for a single Google Drive file ID.
+ * Returns null if the file is inaccessible or not found (403/404), while propagating auth expiry (401).
+ */
+export async function getDriveFileMetadata(
+  accessToken: string,
+  fileId: string
+): Promise<DriveFileMetadataResult | null> {
+  if (!fileId || !fileId.trim()) return null;
+  const params = new URLSearchParams({
+    fields:
+      'id,name,mimeType,thumbnailLink,iconLink,webViewLink,modifiedTime,size,owners(displayName,emailAddress,me),description,hasThumbnail,imageMediaMetadata,trashed',
+    supportsAllDrives: 'true',
+  });
+
+  const response = await fetch(
+    `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?${params.toString()}`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+
+  if (response.status === 401) {
+    throw new DriveAuthExpiredError();
+  }
+
+  if (response.status === 404 || response.status === 403 || response.status === 400) {
+    return null;
+  }
+
+  if (!response.ok) {
+    return null;
+  }
+
+  return (await response.json()) as DriveFileMetadataResult;
+}
+
+/**
+ * Extract a Google Drive file ID from a webViewLink or Drive URL if needed.
+ */
+export function extractDriveFileIdFromUrl(url?: string): string | null {
+  if (!url) return null;
+  const fileMatch = url.match(/\/d\/([a-zA-Z0-9_-]{10,})/);
+  if (fileMatch) return fileMatch[1];
+  const folderMatch = url.match(/\/folders\/([a-zA-Z0-9_-]{10,})/);
+  if (folderMatch) return folderMatch[1];
+  const idMatch = url.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+  if (idMatch) return idMatch[1];
+  return null;
+}
+
+/**
+ * Canonical Google Drive cover thumbnail URL strictly tied to a specific Drive document ID.
+ */
+export function getDriveCoverThumbnailUrl(fileId: string, width = 640): string {
+  return `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w${width}`;
+}
+
+/**
+ * Verify live Drive metadata and cover images (`thumbnailLink`) for:
+ * 1. All files discovered in the root folder scan (re-querying individual metadata for non-folder
+ *    files missing a thumbnailLink in the list response), and
+ * 2. All existing cards on the whiteboard not present in the root listing (e.g. subdirectory cards
+ *    or cards imported from a JSON backup).
+ */
+export async function verifyDriveFilesCoverMetadata(
+  accessToken: string,
+  rootFiles: DriveFileItem[],
+  cardIdsToVerify: Array<{ id: string; mimeType?: string }>
+): Promise<Map<string, DriveFileMetadataResult>> {
+  const verifiedMap = new Map<string, DriveFileMetadataResult>();
+  const idsNeedingDirectLookup: string[] = [];
+  const queuedSet = new Set<string>();
+
+  for (const file of rootFiles) {
+    verifiedMap.set(file.id, { ...file, trashed: false });
+    const isFolder = file.mimeType === 'application/vnd.google-apps.folder';
+    if (!isFolder && !file.thumbnailLink && !queuedSet.has(file.id)) {
+      queuedSet.add(file.id);
+      idsNeedingDirectLookup.push(file.id);
+    }
+  }
+
+  for (const card of cardIdsToVerify) {
+    if (!card.id) continue;
+    const inRoot = verifiedMap.get(card.id);
+    const isFolder = (inRoot?.mimeType || card.mimeType) === 'application/vnd.google-apps.folder';
+    if ((!inRoot || (!isFolder && !inRoot.thumbnailLink)) && !queuedSet.has(card.id)) {
+      queuedSet.add(card.id);
+      idsNeedingDirectLookup.push(card.id);
+    }
+  }
+
+  // Query individual file metadata in bounded concurrent batches so rescans stay fast & reliable
+  const CONCURRENCY = 6;
+  for (let i = 0; i < idsNeedingDirectLookup.length; i += CONCURRENCY) {
+    const batch = idsNeedingDirectLookup.slice(i, i + CONCURRENCY);
+    const results = await Promise.all(
+      batch.map((id) => getDriveFileMetadata(accessToken, id))
+    );
+    results.forEach((meta, idx) => {
+      const targetId = batch[idx];
+      if (meta) {
+        verifiedMap.set(targetId, meta);
+      }
+    });
+  }
+
+  return verifiedMap;
 }
 
 /**
@@ -223,7 +357,13 @@ export async function scanDriveFolder(
  */
 export function getHighResThumbnailUrl(thumbnailLink?: string): string | null {
   if (!thumbnailLink) return null;
-  return thumbnailLink.replace(/=s\d+$/, '=s640');
+  if (/=s\d+(-[a-z]+)?$/i.test(thumbnailLink)) {
+    return thumbnailLink.replace(/=s\d+(-[a-z]+)?$/i, '=s640');
+  }
+  if (/([?&]sz=)s\d+/i.test(thumbnailLink)) {
+    return thumbnailLink.replace(/([?&]sz=)s\d+/i, '$1s640');
+  }
+  return thumbnailLink;
 }
 
 /**
@@ -352,4 +492,190 @@ export async function scanRecursiveSubdirectories(
     foldersCount: allFolders.length,
     filesCount: flatFiles.length,
   };
+}
+
+export interface DriveConfigFileMeta {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+  webViewLink?: string;
+}
+
+/**
+ * Locate the dedicated JSON parameters & board configuration file inside the target Drive folder.
+ */
+export async function findDriveConfigFile(
+  accessToken: string,
+  folderId: string,
+  fileName = DRIVE_CONFIG_FILENAME
+): Promise<DriveConfigFileMeta | null> {
+  const escapedName = fileName.replace(/'/g, "\\'");
+  const params = new URLSearchParams({
+    q: `'${folderId}' in parents and name = '${escapedName}' and trashed = false`,
+    fields: 'files(id,name,modifiedTime,webViewLink)',
+    orderBy: 'modifiedTime desc',
+    pageSize: '5',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+
+  const res = await driveFetch<{ files?: DriveConfigFileMeta[] }>(
+    `${DRIVE_API_BASE}/files?${params.toString()}`,
+    accessToken
+  );
+
+  return res.files && res.files.length > 0 ? res.files[0] : null;
+}
+
+/**
+ * Download and return the raw JSON text of `driveboard-parametres.json` from the online Drive folder.
+ */
+export async function loadDriveConfigJson(
+  accessToken: string,
+  folderId: string,
+  fileName = DRIVE_CONFIG_FILENAME
+): Promise<{ meta: DriveConfigFileMeta; rawText: string } | null> {
+  const meta = await findDriveConfigFile(accessToken, folderId, fileName);
+  if (!meta) return null;
+
+  const response = await fetch(
+    `${DRIVE_API_BASE}/files/${encodeURIComponent(meta.id)}?alt=media&supportsAllDrives=true`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+
+  if (response.status === 401) {
+    throw new DriveAuthExpiredError();
+  }
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(`Impossible de lire ${fileName} sur Google Drive (${response.status}).`);
+  }
+
+  const rawText = await response.text();
+  return { meta, rawText };
+}
+
+function parseDriveWriteError(status: number, bodyText: string): Error {
+  if (status === 401) {
+    return new DriveAuthExpiredError();
+  }
+  if (status === 403) {
+    const lower = bodyText.toLowerCase();
+    if (
+      lower.includes('insufficient') ||
+      lower.includes('scope') ||
+      lower.includes('permission') ||
+      lower.includes('forbidden')
+    ) {
+      return new DriveInsufficientScopeError();
+    }
+    return new DriveInsufficientScopeError();
+  }
+  try {
+    const parsed = JSON.parse(bodyText);
+    if (parsed?.error?.message) {
+      return new Error(parsed.error.message);
+    }
+  } catch {
+    // ignore JSON parse error
+  }
+  return new Error(`Erreur lors de l'enregistrement sur Google Drive (${status}).`);
+}
+
+/**
+ * Create or update `driveboard-parametres.json` directly inside the user's online Google Drive folder.
+ * Uses PATCH media upload when the file already exists, or POST multipart upload when creating it.
+ */
+export async function saveDriveConfigJson(
+  accessToken: string,
+  folderId: string,
+  jsonContent: string,
+  existingFileId?: string | null,
+  fileName = DRIVE_CONFIG_FILENAME
+): Promise<DriveConfigFileMeta> {
+  const fields = 'id,name,modifiedTime,webViewLink';
+  let targetFileId = existingFileId || null;
+
+  if (!targetFileId) {
+    const existing = await findDriveConfigFile(accessToken, folderId, fileName);
+    if (existing) {
+      targetFileId = existing.id;
+    }
+  }
+
+  // 1. Update existing JSON file in place
+  if (targetFileId) {
+    const patchRes = await fetch(
+      `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(
+        targetFileId
+      )}?uploadType=media&supportsAllDrives=true&fields=${encodeURIComponent(fields)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        body: jsonContent,
+      }
+    );
+
+    if (patchRes.ok) {
+      return (await patchRes.json()) as DriveConfigFileMeta;
+    }
+
+    if (patchRes.status !== 404) {
+      const errText = await patchRes.text().catch(() => '');
+      throw parseDriveWriteError(patchRes.status, errText);
+    }
+    // If 404 (file was manually deleted in Drive), fall through and recreate it cleanly
+  }
+
+  // 2. Create new JSON file inside target folder via multipart/related upload
+  const boundary = `driveboard_json_${Date.now().toString(36)}`;
+  const metadata = {
+    name: fileName,
+    mimeType: 'application/json',
+    parents: [folderId],
+    description:
+      'Paramètres et configuration DriveBoard sauvegardés automatiquement (disposition, liens, calques, storyboards).',
+  };
+
+  const multipartBody = [
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    JSON.stringify(metadata),
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    jsonContent,
+    `--${boundary}--`,
+  ].join('\r\n');
+
+  const createRes = await fetch(
+    `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&supportsAllDrives=true&fields=${encodeURIComponent(
+      fields
+    )}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    }
+  );
+
+  if (!createRes.ok) {
+    const errText = await createRes.text().catch(() => '');
+    throw parseDriveWriteError(createRes.status, errText);
+  }
+
+  return (await createRes.json()) as DriveConfigFileMeta;
 }

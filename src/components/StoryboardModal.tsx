@@ -44,6 +44,11 @@ interface StoryboardModalProps {
   currentViewport: ViewportState;
   onSaveStoryboards: (storyboards: Storyboard[], label: string) => void;
   onSaveLayers: (layers: BoardLayer[], label: string) => void;
+  onImportBundle?: (
+    storyboards: Storyboard[],
+    layers?: BoardLayer[],
+    label?: string
+  ) => Storyboard[];
   onStartPlayback: (storyboard: Storyboard) => void;
   onFocusViewport: (viewport: ViewportState) => void;
   folderName?: string;
@@ -61,6 +66,7 @@ export const StoryboardModal: React.FC<StoryboardModalProps> = ({
   currentViewport,
   onSaveStoryboards,
   onSaveLayers,
+  onImportBundle,
   onStartPlayback,
   onFocusViewport,
   folderName = 'play',
@@ -73,6 +79,10 @@ export const StoryboardModal: React.FC<StoryboardModalProps> = ({
   const [newStoryboardTitle, setNewStoryboardTitle] = useState('');
   const [newLayerName, setNewLayerName] = useState('');
   const [newLayerColor, setNewLayerColor] = useState('#2563EB');
+  const [importFeedback, setImportFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeStoryboard =
@@ -268,21 +278,57 @@ export const StoryboardModal: React.FC<StoryboardModalProps> = ({
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setImportFeedback(null);
     try {
       const text = await file.text();
       const parsed = parseStoryboardsJson(text);
-      if (parsed && parsed.storyboards.length > 0) {
+      if (!parsed || parsed.storyboards.length === 0) {
+        setImportFeedback({
+          type: 'error',
+          message: "Aucun storyboard valide trouvé dans ce fichier JSON.",
+        });
+        return;
+      }
+
+      if (onImportBundle) {
+        const added = onImportBundle(
+          parsed.storyboards,
+          parsed.layers,
+          `Import JSON de ${parsed.storyboards.length} storyboard${
+            parsed.storyboards.length > 1 ? 's' : ''
+          }`
+        );
+        if (added.length > 0) {
+          setSelectedStoryboardId(added[0].id);
+          setSelectedSceneIndex(0);
+        }
+        setImportFeedback({
+          type: 'success',
+          message: `${added.length} storyboard${added.length > 1 ? 's' : ''} importé${
+            added.length > 1 ? 's' : ''
+          }${
+            parsed.layers && parsed.layers.length > 0
+              ? ` avec ${parsed.layers.length} calque${parsed.layers.length > 1 ? 's' : ''}`
+              : ''
+          }.`,
+        });
+      } else {
         onSaveStoryboards(
           [...storyboards, ...parsed.storyboards],
           `Import de ${parsed.storyboards.length} storyboards`
         );
-        if (parsed.layers && parsed.layers.length > 0) {
-          onSaveLayers([...layers, ...parsed.layers], 'Import des calques');
-        }
         setSelectedStoryboardId(parsed.storyboards[0].id);
+        setSelectedSceneIndex(0);
+        setImportFeedback({
+          type: 'success',
+          message: `${parsed.storyboards.length} storyboard(s) importé(s).`,
+        });
       }
     } catch {
-      // ignore import error
+      setImportFeedback({
+        type: 'error',
+        message: "Impossible de lire ce fichier JSON.",
+      });
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
@@ -366,6 +412,27 @@ export const StoryboardModal: React.FC<StoryboardModalProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Import Feedback Banner */}
+        {importFeedback && (
+          <div
+            className={`px-6 py-2 text-xs font-medium flex items-center justify-between gap-2 border-b shrink-0 ${
+              importFeedback.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
+            }`}
+          >
+            <span>{importFeedback.message}</span>
+            <button
+              type="button"
+              onClick={() => setImportFeedback(null)}
+              className="p-0.5 rounded hover:bg-black/5"
+              aria-label="Fermer la notification"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Navigation Tabs */}
         <div className="px-6 border-b border-slate-200 flex items-center gap-6 bg-white shrink-0 text-xs font-semibold">

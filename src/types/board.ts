@@ -6,6 +6,7 @@ export const TARGET_FOLDER_URL =
 export const TARGET_ACCOUNT_EMAIL = 'emmanuel.malfait@gmail.com';
 export const TARGET_FOLDER_NAME = 'play';
 export const PROF_EMAIL = 'prof.c2phi.fr@gmail.com';
+export const DRIVE_CONFIG_FILENAME = 'driveboard-parametres.json';
 
 export interface DriveOwner {
   displayName?: string;
@@ -168,6 +169,7 @@ export interface BoardSnapshotState {
   layers: BoardLayer[];
   storyboards: Storyboard[];
   activeStoryboardId?: string | null;
+  dismissedFileIds?: string[];
 }
 
 export type HistoryCategory =

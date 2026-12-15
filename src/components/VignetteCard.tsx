@@ -27,8 +27,14 @@ import {
 } from '../utils/fileHelpers';
 import {
   fetchAuthenticatedImageBlob,
+  getDriveCoverThumbnailUrl,
   getHighResThumbnailUrl,
 } from '../services/googleDrive';
+import {
+  ExtractedDocCover,
+  extractDocCoverImage,
+  isDocCoverExtractable,
+} from '../services/docCoverExtractor';
 
 interface VignetteCardProps {
   item: VignetteItem;
@@ -37,6 +43,8 @@ interface VignetteCardProps {
   isDraggingOrTransforming: boolean;
   zoom: number;
   accessToken: string | null;
+  coverVerifyNonce?: number;
+  extractedCover?: ExtractedDocCover | null;
   dimmed?: boolean;
   onSelect: (id: string, additive: boolean) => void;
   onStartDrag: (id: string, e: React.PointerEvent) => void;
@@ -49,10 +57,51 @@ interface VignetteCardProps {
   onResetRotation: (id: string) => void;
   onBringToFront: (id: string) => void;
   onSendToBack: (id: string) => void;
-  onRemoveMissing: (id: string) => void;
+  onRemove: (id: string) => void;
 }
 
 const ACCENT_KEYS: CardAccent[] = ['neutral', 'cobalt', 'emerald', 'amber', 'coral', 'slate'];
+
+function buildCoverCandidates(
+  item: VignetteItem,
+  extractedCover?: ExtractedDocCover | null
+): string[] {
+  if (item.mimeType === 'application/vnd.google-apps.folder') {
+    return [];
+  }
+  const candidates: string[] = [];
+
+  // Prefer directly extracted embedded cover images / built-in doc thumbnails from .doc/.docx/Google Docs
+  if (
+    extractedCover?.url &&
+    (extractedCover.source === 'embedded-image' || extractedCover.source === 'doc-thumbnail')
+  ) {
+    candidates.push(extractedCover.url);
+  }
+
+  const highRes = getHighResThumbnailUrl(item.thumbnailLink);
+  if (highRes && !candidates.includes(highRes)) candidates.push(highRes);
+  if (item.thumbnailLink && !candidates.includes(item.thumbnailLink)) {
+    candidates.push(item.thumbnailLink);
+  }
+  if (item.id && !item.missingInDrive) {
+    const canonicalCover = getDriveCoverThumbnailUrl(item.id, 640);
+    if (!candidates.includes(canonicalCover)) {
+      candidates.push(canonicalCover);
+    }
+  }
+
+  // Fallback to rendered first-page document cover if Drive thumbnails fail (e.g. iframe cookie restrictions)
+  if (
+    extractedCover?.url &&
+    extractedCover.source === 'rendered-page' &&
+    !candidates.includes(extractedCover.url)
+  ) {
+    candidates.push(extractedCover.url);
+  }
+
+  return candidates;
+}
 
 export const VignetteCard: React.FC<VignetteCardProps> = ({
   item,
@@ -61,6 +110,8 @@ export const VignetteCard: React.FC<VignetteCardProps> = ({
   isDraggingOrTransforming,
   zoom,
   accessToken,
+  coverVerifyNonce = 0,
+  extractedCover = null,
   dimmed = false,
   onSelect,
   onStartDrag,
@@ -73,14 +124,20 @@ export const VignetteCard: React.FC<VignetteCardProps> = ({
   onResetRotation,
   onBringToFront,
   onSendToBack,
-  onRemoveMissing,
+  onRemove,
 }) => {
   const descriptor = describeMimeType(item.mimeType, item.name);
   const accentStyle = CARD_ACCENTS[item.accent] || CARD_ACCENTS.neutral;
 
-  const highResUrl = getHighResThumbnailUrl(item.thumbnailLink);
-  const [imgSrc, setImgSrc] = useState<string | null>(highResUrl);
-  const [imgFailed, setImgFailed] = useState(false);
+  const [localExtractedCover, setLocalExtractedCover] = useState<ExtractedDocCover | null>(null);
+  const effectiveExtractedCover = extractedCover || localExtractedCover;
+
+  const initialCandidates = buildCoverCandidates(item, effectiveExtractedCover);
+  const candidatesRef = useRef<string[]>(initialCandidates);
+  const candidateIdxRef = useRef<number>(0);
+
+  const [imgSrc, setImgSrc] = useState<string | null>(initialCandidates[0] || null);
+  const [imgFailed, setImgFailed] = useState<boolean>(initialCandidates.length === 0);
   const [triedAuthBlob, setTriedAuthBlob] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
 
@@ -91,12 +148,62 @@ export const VignetteCard: React.FC<VignetteCardProps> = ({
     setDraftNote(item.note);
   }, [item.note]);
 
+  // Lazily extract cover image for doc files (.doc, .docx, Google Docs, .odt, .pptx) if not already provided
   useEffect(() => {
-    const nextUrl = getHighResThumbnailUrl(item.thumbnailLink);
-    setImgSrc(nextUrl);
-    setImgFailed(!nextUrl);
+    if (extractedCover) {
+      setLocalExtractedCover(null);
+      return;
+    }
+    if (
+      !accessToken ||
+      item.missingInDrive ||
+      !isDocCoverExtractable(item.mimeType, item.name)
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    extractDocCoverImage(accessToken, item)
+      .then((cover) => {
+        if (!cancelled && cover) {
+          setLocalExtractedCover(cover);
+        }
+      })
+      .catch(() => {
+        // Silent fallback to standard Drive thumbnail
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    accessToken,
+    extractedCover,
+    item.id,
+    item.mimeType,
+    item.name,
+    item.modifiedTime,
+    item.missingInDrive,
+    coverVerifyNonce,
+  ]);
+
+  useEffect(() => {
+    const nextCandidates = buildCoverCandidates(item, effectiveExtractedCover);
+    candidatesRef.current = nextCandidates;
+    candidateIdxRef.current = 0;
+    setImgSrc(nextCandidates[0] || null);
+    setImgFailed(nextCandidates.length === 0);
     setTriedAuthBlob(false);
-  }, [item.thumbnailLink, item.id]);
+  }, [
+    item.thumbnailLink,
+    item.id,
+    item.mimeType,
+    item.missingInDrive,
+    accessToken,
+    coverVerifyNonce,
+    effectiveExtractedCover?.url,
+    effectiveExtractedCover?.source,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -108,6 +215,14 @@ export const VignetteCard: React.FC<VignetteCardProps> = ({
   }, []);
 
   const handleImageError = async () => {
+    const nextIdx = candidateIdxRef.current + 1;
+    if (nextIdx < candidatesRef.current.length) {
+      candidateIdxRef.current = nextIdx;
+      setImgSrc(candidatesRef.current[nextIdx]);
+      setImgFailed(false);
+      return;
+    }
+
     if (!triedAuthBlob && accessToken && item.mimeType.startsWith('image/')) {
       setTriedAuthBlob(true);
       const blobUrl = await fetchAuthenticatedImageBlob(accessToken, item.id);
@@ -196,7 +311,7 @@ export const VignetteCard: React.FC<VignetteCardProps> = ({
         zIndex: item.zIndex + 20,
         borderColor: isSelected ? accentStyle.ring : accentStyle.border,
       }}
-      className={`absolute top-0 left-0 rounded-xl bg-white select-none flex flex-col ${
+      className={`group absolute top-0 left-0 rounded-xl bg-white select-none flex flex-col ${
         isTimeTraveling && !isDraggingOrTransforming ? 'time-travel-transition' : ''
       } ${
         isSelected
@@ -322,17 +437,16 @@ export const VignetteCard: React.FC<VignetteCardProps> = ({
             </button>
           )}
 
-          {item.missingInDrive && (
-            <button
-              type="button"
-              onClick={() => onRemoveMissing(item.id)}
-              title="Retirer cette vignette absente de Drive"
-              aria-label="Retirer la vignette"
-              className="p-1.5 rounded hover:bg-red-50 text-red-600 transition-colors"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <div className="h-4 w-px bg-slate-200 mx-0.5" />
+          <button
+            type="button"
+            onClick={() => onRemove(item.id)}
+            title="Retirer cette fiche du tableau"
+            aria-label="Retirer cette fiche du tableau"
+            className="p-1.5 rounded hover:bg-red-50 text-slate-500 hover:text-red-600 transition-colors"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -355,15 +469,40 @@ export const VignetteCard: React.FC<VignetteCardProps> = ({
           renderFallbackArtwork()
         )}
 
-        {/* Lock icon corner indicator if locked */}
-        {item.locked && (
-          <div
-            title="Position verrouillée"
-            className="absolute top-2 right-2 w-6 h-6 rounded-md bg-white/90 border border-slate-200 flex items-center justify-center text-amber-600 shadow-xs"
-          >
-            <Lock className="w-3 h-3" />
-          </div>
-        )}
+        {/* Top-Right Corner Controls: Lock indicator + Trash button to remove from board */}
+        <div
+          data-card-interactive="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-2 right-2 flex items-center gap-1 z-20"
+        >
+          {item.locked && (
+            <div
+              title="Position verrouillée"
+              className="w-7 h-7 rounded-lg bg-white/92 border border-slate-200 flex items-center justify-center text-amber-600 shadow-xs"
+            >
+              <Lock className="w-3.5 h-3.5" />
+            </div>
+          )}
+
+          {!isTimeTraveling && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemove(item.id);
+              }}
+              title="Retirer cette fiche du tableau"
+              aria-label={`Retirer ${item.name} du tableau`}
+              className={`w-7 h-7 rounded-lg bg-white/92 hover:bg-red-50 border border-slate-200/90 hover:border-red-300 text-slate-500 hover:text-red-600 flex items-center justify-center shadow-xs transition-all touch-manipulation ${
+                isSelected
+                  ? 'opacity-100'
+                  : 'opacity-80 sm:opacity-55 sm:group-hover:opacity-100 focus:opacity-100'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
 
         {/* Missing in Drive Notice */}
         {item.missingInDrive && (

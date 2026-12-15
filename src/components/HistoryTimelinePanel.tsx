@@ -294,7 +294,7 @@ export const HistoryTimelinePanel: React.FC<HistoryTimelinePanelProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="application/json"
+                accept=".json,application/json"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];

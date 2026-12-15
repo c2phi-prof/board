@@ -3,6 +3,8 @@ import { User } from 'firebase/auth';
 import {
   AlertCircle,
   Clapperboard,
+  CloudCheck,
+  CloudUpload,
   ExternalLink,
   Eye,
   FolderCheck,
@@ -44,6 +46,7 @@ import {
   BoardZone,
   CardAccent,
   DEFAULT_LAYER,
+  DRIVE_CONFIG_FILENAME,
   DriveFileItem,
   DriveFolderCandidate,
   HistoryCategory,
@@ -73,19 +76,34 @@ import {
 } from './services/googleAuth';
 import {
   DriveAuthExpiredError,
+  DriveConfigFileMeta,
+  DriveInsufficientScopeError,
   getFolderMetadata,
+  loadDriveConfigJson,
+  saveDriveConfigJson,
   scanDriveFolder,
+  verifyDriveFilesCoverMetadata,
 } from './services/googleDrive';
 import {
+  ExtractedDocCover,
+  extractDocCoversBatch,
+} from './services/docCoverExtractor';
+import {
   appendHistorySnapshot,
+  buildCloudConfigPayload,
   buildSourceStorageKey,
   cloneSnapshotState,
   createEmptyState,
   exportBoardHistoryJson,
   generateId,
   loadBoardRecord,
+  mergeLayersWithoutDuplicates,
+  mergeStoryboardsWithoutDuplicates,
+  parseImportedBoardJson,
   persistBoardRecord,
+  pruneBoardRecord,
   reconcileDriveScanWithState,
+  syncDriveFilesMetadataIntoState,
 } from './services/boardStorage';
 import {
   arrangeVignettesGrid,
@@ -105,6 +123,10 @@ import { MindMapModal } from './components/MindMapModal';
 import { StoryboardModal } from './components/StoryboardModal';
 import { StoryboardPlayerBar } from './components/StoryboardPlayerBar';
 import { SubdirectoryExplorerDrawer } from './components/SubdirectoryExplorerDrawer';
+import {
+  DriveSaveConfirmModal,
+  DriveSaveConfirmMode,
+} from './components/DriveSaveConfirmModal';
 
 type ToolMode = 'select' | 'pan' | 'link';
 
@@ -133,6 +155,8 @@ interface InteractionState {
   centerClientY?: number;
   startAngleDeg?: number;
   moved: boolean;
+  switchToSelectOnClick?: boolean;
+  switchToPanOnClick?: boolean;
 }
 
 interface MarqueeRect {
@@ -164,6 +188,10 @@ export default function App() {
   const [isScanning, setIsScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  const [coverVerifyNonce, setCoverVerifyNonce] = useState(0);
+  const [extractedCoversById, setExtractedCoversById] = useState<
+    Record<string, ExtractedDocCover>
+  >({});
 
   // Board Record & Time-Travel History state
   const [record, setRecord] = useState<BoardStorageRecord | null>(null);
@@ -207,6 +235,18 @@ export default function App() {
   // Explorateur de sous-répertoires Drive
   const [isSubdirectoryExplorerOpen, setIsSubdirectoryExplorerOpen] = useState(false);
 
+  // Sauvegarde automatique JSON dans le répertoire Google Drive en ligne (« play »)
+  const [driveConfigMeta, setDriveConfigMeta] = useState<DriveConfigFileMeta | null>(null);
+  const [isSyncingToDrive, setIsSyncingToDrive] = useState(false);
+  const [driveSyncError, setDriveSyncError] = useState<string | null>(null);
+  const [driveNeedsWritePermission, setDriveNeedsWritePermission] = useState(false);
+  const [lastDriveSyncAt, setLastDriveSyncAt] = useState<number | null>(null);
+  const [driveConfirmMode, setDriveConfirmMode] = useState<DriveSaveConfirmMode | null>(null);
+  const driveConfigFileIdRef = useRef<string | null>(null);
+  const isApplyingCloudConfigRef = useRef(false);
+  const lastUploadedSignatureRef = useRef<string>('');
+  const driveAutoSaveTimerRef = useRef<number | null>(null);
+
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const interactionRef = useRef<InteractionState | null>(null);
   const viewportRef = useRef<ViewportState>(viewport);
@@ -214,6 +254,12 @@ export default function App() {
 
   const draftStateRef = useRef<BoardSnapshotState>(draftState);
   draftStateRef.current = draftState;
+
+  const settingsRef = useRef<BoardSettings>(settings);
+  settingsRef.current = settings;
+
+  const recordRef = useRef<BoardStorageRecord | null>(record);
+  recordRef.current = record;
 
   const isTimeTraveling =
     record !== null && viewingIndex >= 0 && viewingIndex < record.headIndex;
@@ -297,6 +343,7 @@ export default function App() {
           !isMindMapModalOpen &&
           !isStoryboardModalOpen &&
           !isSubdirectoryExplorerOpen &&
+          !driveConfirmMode &&
           !previewItem
         ) {
           setAreBordersHidden(true);
@@ -314,6 +361,7 @@ export default function App() {
     isMindMapModalOpen,
     isStoryboardModalOpen,
     isSubdirectoryExplorerOpen,
+    driveConfirmMode,
     previewItem,
   ]);
 
@@ -367,14 +415,16 @@ export default function App() {
     return unsub;
   }, []);
 
-  const handleSignIn = async (forceAccountSelect = false) => {
+  const handleSignIn = async (forceAccountSelect = false, forceConsent = false) => {
     setIsSigningIn(true);
     setAuthError(null);
     setIsAccountMenuOpen(false);
     try {
-      const res = await googleSignIn(forceAccountSelect, TARGET_ACCOUNT_EMAIL);
+      const res = await googleSignIn(forceAccountSelect, TARGET_ACCOUNT_EMAIL, forceConsent);
       setUser(res.user);
       setAccessToken(res.accessToken);
+      setDriveNeedsWritePermission(false);
+      setDriveSyncError(null);
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -394,6 +444,11 @@ export default function App() {
     setActiveFolder(null);
     setRecord(null);
     setDraftState(createEmptyState());
+    setDriveConfigMeta(null);
+    driveConfigFileIdRef.current = null;
+    lastUploadedSignatureRef.current = '';
+    setDriveNeedsWritePermission(false);
+    setDriveSyncError(null);
   };
 
   // Fit all vignettes cleanly inside the canvas viewport
@@ -609,6 +664,114 @@ export default function App() {
     [draftState, commitBoardChange]
   );
 
+  // Atomic import of storyboards + layers from JSON without stale-closure overwrite
+  const handleImportStoryboardsAndLayers = useCallback(
+    (
+      importedStoryboards: Storyboard[],
+      importedLayers?: BoardLayer[],
+      label?: string
+    ): Storyboard[] => {
+      const { merged: mergedStoryboards, added } = mergeStoryboardsWithoutDuplicates(
+        draftState.storyboards || [],
+        importedStoryboards
+      );
+      const mergedLayers = mergeLayersWithoutDuplicates(
+        draftState.layers || [DEFAULT_LAYER],
+        importedLayers
+      );
+      const next: BoardSnapshotState = {
+        ...draftState,
+        storyboards: mergedStoryboards,
+        layers: mergedLayers,
+        activeStoryboardId: added[0]?.id ?? draftState.activeStoryboardId ?? null,
+      };
+      commitBoardChange(
+        next,
+        label || `Import JSON de ${added.length} storyboard${added.length > 1 ? 's' : ''}`,
+        'import'
+      );
+      return added;
+    },
+    [draftState, commitBoardChange]
+  );
+
+  // Extract cover images directly from Google Docs / .docx / .doc / .odt / .pptx documents
+  const refreshDocCoversForVignettes = useCallback(
+    async (
+      token: string,
+      vignettes: VignetteItem[],
+      forceRefresh = false
+    ): Promise<number> => {
+      if (!token || vignettes.length === 0) return 0;
+      try {
+        const extractedMap = await extractDocCoversBatch(token, vignettes, {
+          forceRefresh,
+          concurrency: 4,
+        });
+        if (extractedMap.size === 0) return 0;
+        setExtractedCoversById((prev) => {
+          const next = { ...prev };
+          extractedMap.forEach((cover, id) => {
+            next[id] = cover;
+          });
+          return next;
+        });
+        return extractedMap.size;
+      } catch (err: unknown) {
+        if (err instanceof DriveAuthExpiredError) {
+          clearCachedToken();
+          setAccessToken(null);
+          setAuthError(err.message);
+        }
+        return 0;
+      }
+    },
+    []
+  );
+
+  // Sync live cover images & Drive metadata whenever a subdirectory rescan runs
+  const handleSyncScannedDriveFiles = useCallback(
+    (scannedFiles: DriveFileItem[]) => {
+      if (!scannedFiles || scannedFiles.length === 0) return;
+      const synced = syncDriveFilesMetadataIntoState(draftState, scannedFiles);
+      const token = getAccessToken() || accessToken;
+      if (token) {
+        const scannedIdSet = new Set(scannedFiles.map((f) => f.id));
+        const matchingCards = synced.nextState.vignettes.filter((v) =>
+          scannedIdSet.has(v.id)
+        );
+        if (matchingCards.length > 0) {
+          void refreshDocCoversForVignettes(token, matchingCards, true);
+        }
+      }
+      if (synced.updatedCount === 0) return;
+
+      setDraftState(synced.nextState);
+      setRecord((prev) => {
+        if (!prev || prev.headIndex < 0 || !prev.history[prev.headIndex]) return prev;
+        const nextHistory = prev.history.map((entry, idx) =>
+          idx === prev.headIndex
+            ? {
+                ...entry,
+                vignetteCount: synced.nextState.vignettes.length,
+                state: cloneSnapshotState(synced.nextState),
+              }
+            : entry
+        );
+        const updated: BoardStorageRecord = {
+          ...prev,
+          lastScanAt: Date.now(),
+          history: nextHistory,
+        };
+        persistBoardRecord(updated);
+        return updated;
+      });
+      setCoverVerifyNonce((n) => n + 1);
+      setLastSavedAt(Date.now());
+    },
+    [draftState, accessToken, refreshDocCoversForVignettes]
+  );
+
   const handleStartStoryboardPlayback = useCallback((storyboard: Storyboard) => {
     setActivePlayingStoryboard(storyboard);
     setActiveStoryboardSceneIndex(0);
@@ -781,13 +944,71 @@ export default function App() {
         const storageKey = buildSourceStorageKey('exclusive-folder', chosenFolder.id);
         const ownerEmail =
           chosenFolder.owners?.[0]?.emailAddress || TARGET_ACCOUNT_EMAIL;
-        const existingRecord = loadBoardRecord(
+        let existingRecord = loadBoardRecord(
           storageKey,
           'exclusive-folder',
           chosenFolder.id,
           chosenFolder.name,
           ownerEmail
         );
+
+        // Check if an online JSON parameters file (`driveboard-parametres.json`) exists in `play`
+        let loadedFromDriveNotice = false;
+        try {
+          const remoteConfig = await loadDriveConfigJson(token, chosenFolder.id);
+          if (remoteConfig) {
+            driveConfigFileIdRef.current = remoteConfig.meta.id;
+            setDriveConfigMeta(remoteConfig.meta);
+            const parsedRemote = parseImportedBoardJson(remoteConfig.rawText);
+            if (parsedRemote.ok && parsedRemote.kind === 'history') {
+              const localHeadTs =
+                existingRecord.headIndex >= 0 && existingRecord.history[existingRecord.headIndex]
+                  ? existingRecord.history[existingRecord.headIndex].timestamp
+                  : 0;
+              const remoteTs =
+                parsedRemote.updatedAt ||
+                parsedRemote.entries[parsedRemote.entries.length - 1]?.timestamp ||
+                0;
+
+              if (existingRecord.history.length === 0 || remoteTs > localHeadTs + 1000) {
+                isApplyingCloudConfigRef.current = true;
+                existingRecord = pruneBoardRecord({
+                  ...existingRecord,
+                  folderId: chosenFolder.id,
+                  folderName: chosenFolder.name,
+                  folderOwner: ownerEmail,
+                  history: parsedRemote.entries,
+                  headIndex: parsedRemote.entries.length - 1,
+                });
+                persistBoardRecord(existingRecord);
+
+                if (parsedRemote.settings) {
+                  const mergedSettings: BoardSettings = {
+                    ...parsedRemote.settings,
+                    autoSaveToDrive: Boolean(
+                      parsedRemote.settings.autoSaveToDrive || settingsRef.current.autoSaveToDrive
+                    ),
+                    driveAutoSaveConfirmed: Boolean(
+                      parsedRemote.settings.driveAutoSaveConfirmed ||
+                        settingsRef.current.driveAutoSaveConfirmed
+                    ),
+                  };
+                  setSettings(mergedSettings);
+                  saveBoardSettings(mergedSettings);
+                }
+                loadedFromDriveNotice = true;
+                window.setTimeout(() => {
+                  isApplyingCloudConfigRef.current = false;
+                }, 400);
+              }
+            }
+          }
+        } catch (remoteErr: unknown) {
+          if (remoteErr instanceof DriveAuthExpiredError) {
+            throw remoteErr;
+          }
+          // Non-fatal: continue with local record if remote JSON cannot be read
+        }
 
         const baseState =
           existingRecord.headIndex >= 0 &&
@@ -797,9 +1018,18 @@ export default function App() {
               )
             : createEmptyState();
 
-        // Live scan of Drive folder contents on every access
+        // Live scan of Drive folder contents + cover image verification on every rescan
         const files = await scanDriveFolder(token, chosenFolder.id);
-        const reconciled = reconcileDriveScanWithState(baseState, files);
+        const verifiedMetadataById = await verifyDriveFilesCoverMetadata(
+          token,
+          files,
+          baseState.vignettes
+        );
+        const reconciled = reconcileDriveScanWithState(
+          baseState,
+          files,
+          verifiedMetadataById
+        );
         const organizedState = sanitizeAndOrganizeElements(reconciled.nextState);
 
         let updatedRecord: BoardStorageRecord = {
@@ -810,6 +1040,19 @@ export default function App() {
           lastScanAt: Date.now(),
         };
 
+        const coverSuffix =
+          reconciled.nonFolderCount > 0
+            ? ` · ${reconciled.coversPresentCount}/${reconciled.nonFolderCount} couverture${
+                reconciled.nonFolderCount > 1 ? 's' : ''
+              } vérifiée${reconciled.nonFolderCount > 1 ? 's' : ''}${
+                reconciled.coversUpdatedCount > 0
+                  ? ` (${reconciled.coversUpdatedCount} actualisée${
+                      reconciled.coversUpdatedCount > 1 ? 's' : ''
+                    })`
+                  : ''
+              }`
+            : '';
+
         if (updatedRecord.history.length === 0) {
           updatedRecord = appendHistorySnapshot(
             updatedRecord,
@@ -818,12 +1061,12 @@ export default function App() {
             'scan',
             `${files.length} document${files.length > 1 ? 's' : ''} détecté${
               files.length > 1 ? 's' : ''
-            }`
+            }${coverSuffix}`
           );
           setScanNotice(
             `Scan terminé : ${files.length} document${
               files.length > 1 ? 's' : ''
-            } chargé${files.length > 1 ? 's' : ''}`
+            } chargé${files.length > 1 ? 's' : ''}${coverSuffix}`
           );
         } else if (reconciled.hasStructuralChanges) {
           const parts: string[] = [];
@@ -854,25 +1097,53 @@ export default function App() {
             'scan',
             `${files.length} fichier${files.length > 1 ? 's' : ''} dans « ${
               chosenFolder.name
-            } »`
+            } »${coverSuffix}`
           );
-          setScanNotice(`Synchronisé : ${summary}`);
+          setScanNotice(`Synchronisé : ${summary}${coverSuffix}`);
         } else {
+          // Always persist freshly verified cover images & metadata into the head snapshot
+          if (
+            updatedRecord.headIndex >= 0 &&
+            updatedRecord.history[updatedRecord.headIndex]
+          ) {
+            updatedRecord = {
+              ...updatedRecord,
+              history: updatedRecord.history.map((entry, idx) =>
+                idx === updatedRecord.headIndex
+                  ? {
+                      ...entry,
+                      vignetteCount: organizedState.vignettes.length,
+                      state: cloneSnapshotState(organizedState),
+                    }
+                  : entry
+              ),
+            };
+          }
           persistBoardRecord(updatedRecord);
           setScanNotice(
-            `Répertoire « ${chosenFolder.name} » à jour (${files.length} fichier${
+            `${
+              loadedFromDriveNotice ? 'Paramètres JSON chargés depuis Drive · ' : ''
+            }Répertoire « ${chosenFolder.name} » à jour (${files.length} fichier${
               files.length > 1 ? 's' : ''
-            })`
+            })${coverSuffix}`
           );
         }
 
         setRecord(updatedRecord);
         setDraftState(organizedState);
         setViewingIndex(updatedRecord.headIndex);
+        setCoverVerifyNonce((n) => n + 1);
         setLastSavedAt(Date.now());
         setSelectedVignetteIds([]);
         setSelectedZoneId(null);
         setSelectedStickyId(null);
+
+        // Extract cover images directly from Google Docs / .docx / .doc files in background
+        void refreshDocCoversForVignettes(
+          token,
+          organizedState.vignettes,
+          !autoFitOnInitial
+        );
 
         if (autoFitOnInitial) {
           window.setTimeout(() => centerBoardAt100(organizedState), 60);
@@ -893,7 +1164,7 @@ export default function App() {
         setIsScanning(false);
       }
     },
-    [accessToken, centerBoardAt100, fitBoardToView]
+    [accessToken, centerBoardAt100, fitBoardToView, refreshDocCoversForVignettes]
   );
 
   // Automatic live scan of TARGET_FOLDER_ID on each access
@@ -904,6 +1175,362 @@ export default function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accessToken]);
+
+  // Compute a compact signature for detecting real changes to upload to Google Drive
+  const buildCloudSyncSignature = useCallback(
+    (s: BoardSettings, r: BoardStorageRecord | null): string => {
+      const head = r && r.headIndex >= 0 ? r.history[r.headIndex] : null;
+      return JSON.stringify({
+        s,
+        headId: head?.id || '',
+        headTs: head?.timestamp || 0,
+        len: r?.history.length || 0,
+        vCount: head?.vignetteCount || 0,
+        lastScanAt: r?.lastScanAt || 0,
+      });
+    },
+    []
+  );
+
+  // Upload `driveboard-parametres.json` into the user's online `play` Google Drive folder
+  const performDriveConfigSave = useCallback(
+    async (
+      overrideSettings?: BoardSettings,
+      overrideRecord?: BoardStorageRecord | null,
+      overrideState?: BoardSnapshotState,
+      showNotice = false,
+      overrideToken?: string | null
+    ): Promise<boolean> => {
+      const token = overrideToken || getAccessToken() || accessToken;
+      if (!token) return false;
+
+      const effectiveSettings = overrideSettings || settingsRef.current;
+      const folderId = activeFolder?.id || TARGET_FOLDER_ID;
+      const folderName = activeFolder?.name || TARGET_FOLDER_NAME;
+      const ownerEmail =
+        activeFolder?.owners?.[0]?.emailAddress || TARGET_ACCOUNT_EMAIL;
+
+      const effectiveState = overrideState || draftStateRef.current;
+      const effectiveRecord: BoardStorageRecord =
+        overrideRecord ||
+        recordRef.current || {
+          sourceKey: buildSourceStorageKey('exclusive-folder', folderId),
+          sourceType: 'exclusive-folder',
+          folderId,
+          folderName,
+          folderOwner: ownerEmail,
+          lastScanAt: Date.now(),
+          history: [
+            {
+              id: generateId('snap'),
+              timestamp: Date.now(),
+              actionLabel: 'Sauvegarde paramètres JSON',
+              category: 'scan',
+              vignetteCount: effectiveState.vignettes.length,
+              state: cloneSnapshotState(effectiveState),
+            },
+          ],
+          headIndex: 0,
+        };
+
+      setIsSyncingToDrive(true);
+      setDriveSyncError(null);
+      try {
+        const payload = buildCloudConfigPayload(
+          folderId,
+          folderName,
+          effectiveSettings,
+          effectiveRecord,
+          effectiveState
+        );
+        const jsonText = JSON.stringify(payload, null, 2);
+        const savedMeta = await saveDriveConfigJson(
+          token,
+          folderId,
+          jsonText,
+          driveConfigFileIdRef.current
+        );
+        driveConfigFileIdRef.current = savedMeta.id;
+        setDriveConfigMeta(savedMeta);
+        setLastDriveSyncAt(Date.now());
+        setDriveNeedsWritePermission(false);
+        setDriveSyncError(null);
+        lastUploadedSignatureRef.current = buildCloudSyncSignature(
+          effectiveSettings,
+          effectiveRecord
+        );
+        if (showNotice) {
+          setScanNotice(
+            `Paramètres JSON enregistrés (${DRIVE_CONFIG_FILENAME}) dans le répertoire « ${folderName} » sur Google Drive.`
+          );
+        }
+        return true;
+      } catch (err: unknown) {
+        if (err instanceof DriveAuthExpiredError) {
+          clearCachedToken();
+          setAccessToken(null);
+          setAuthError(err.message);
+        } else if (err instanceof DriveInsufficientScopeError) {
+          setDriveNeedsWritePermission(true);
+          setDriveSyncError(err.message);
+        } else {
+          setDriveSyncError(
+            err instanceof Error
+              ? err.message
+              : "Impossible d'enregistrer les paramètres JSON sur Google Drive."
+          );
+        }
+        return false;
+      } finally {
+        setIsSyncingToDrive(false);
+      }
+    },
+    [accessToken, activeFolder, buildCloudSyncSignature]
+  );
+
+  // Explicit confirmation handlers before writing/enabling automatic JSON backup in Drive
+  const handleRequestToggleAutoSaveToDrive = useCallback(
+    (enable: boolean) => {
+      if (!enable) {
+        handleUpdateSettings({
+          ...settingsRef.current,
+          autoSaveToDrive: false,
+        });
+        setScanNotice('Sauvegarde automatique sur Google Drive désactivée.');
+        return;
+      }
+      setDriveConfirmMode('enable-autosave');
+    },
+    [handleUpdateSettings]
+  );
+
+  const handleRequestSaveNowToDrive = useCallback(() => {
+    setDriveConfirmMode('manual-save');
+  }, []);
+
+  const handleConfirmDriveSave = useCallback(async () => {
+    const mode = driveConfirmMode;
+    if (!mode) return;
+
+    if (mode === 'enable-autosave') {
+      const nextSettings: BoardSettings = {
+        ...settingsRef.current,
+        autoSaveToDrive: true,
+        driveAutoSaveConfirmed: true,
+      };
+      handleUpdateSettings(nextSettings);
+      await performDriveConfigSave(nextSettings, recordRef.current, draftStateRef.current, true);
+      setDriveConfirmMode(null);
+      return;
+    }
+
+    await performDriveConfigSave(
+      settingsRef.current,
+      recordRef.current,
+      draftStateRef.current,
+      true
+    );
+    setDriveConfirmMode(null);
+  }, [driveConfirmMode, handleUpdateSettings, performDriveConfigSave]);
+
+  const handleGrantDriveWritePermission = useCallback(async () => {
+    setIsSigningIn(true);
+    setAuthError(null);
+    setDriveSyncError(null);
+    try {
+      const res = await googleSignIn(false, TARGET_ACCOUNT_EMAIL, true);
+      setUser(res.user);
+      setAccessToken(res.accessToken);
+      setDriveNeedsWritePermission(false);
+      if (settingsRef.current.autoSaveToDrive && settingsRef.current.driveAutoSaveConfirmed) {
+        await performDriveConfigSave(
+          settingsRef.current,
+          recordRef.current,
+          draftStateRef.current,
+          true,
+          res.accessToken
+        );
+      }
+    } catch (err: unknown) {
+      setDriveSyncError(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'obtenir l'autorisation d'écriture Google Drive."
+      );
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, [performDriveConfigSave]);
+
+  // Manually reload `driveboard-parametres.json` from the online `play` folder
+  const handleLoadFromDriveConfig = useCallback(async () => {
+    const token = getAccessToken() || accessToken;
+    if (!token) return;
+    const folderId = activeFolder?.id || TARGET_FOLDER_ID;
+    const folderName = activeFolder?.name || TARGET_FOLDER_NAME;
+    const ownerEmail =
+      activeFolder?.owners?.[0]?.emailAddress || TARGET_ACCOUNT_EMAIL;
+
+    setIsSyncingToDrive(true);
+    setDriveSyncError(null);
+    setScanError(null);
+    try {
+      const remote = await loadDriveConfigJson(token, folderId);
+      if (!remote) {
+        setScanNotice(
+          `Aucun fichier ${DRIVE_CONFIG_FILENAME} trouvé dans « ${folderName} ».`
+        );
+        return;
+      }
+
+      driveConfigFileIdRef.current = remote.meta.id;
+      setDriveConfigMeta(remote.meta);
+
+      const parsed = parseImportedBoardJson(remote.rawText);
+      if (!parsed.ok || parsed.kind !== 'history') {
+        setDriveSyncError(
+          parsed.ok
+            ? 'Format de sauvegarde Drive non reconnu.'
+            : parsed.error
+        );
+        return;
+      }
+
+      isApplyingCloudConfigRef.current = true;
+      let finalHeadState = cloneSnapshotState(parsed.headState);
+      if (finalHeadState.vignettes.length > 0) {
+        const verifiedMap = await verifyDriveFilesCoverMetadata(
+          token,
+          [],
+          finalHeadState.vignettes
+        );
+        const synced = syncDriveFilesMetadataIntoState(
+          finalHeadState,
+          Array.from(verifiedMap.values())
+        );
+        finalHeadState = synced.nextState;
+      }
+
+      const loadedEntries = parsed.entries.map((entry, idx) =>
+        idx === parsed.entries.length - 1
+          ? {
+              ...entry,
+              vignetteCount: finalHeadState.vignettes.length,
+              state: cloneSnapshotState(finalHeadState),
+            }
+          : entry
+      );
+
+      const restoredRecord = pruneBoardRecord({
+        sourceKey: buildSourceStorageKey('exclusive-folder', folderId),
+        sourceType: 'exclusive-folder',
+        folderId,
+        folderName,
+        folderOwner: ownerEmail,
+        lastScanAt: Date.now(),
+        history: loadedEntries,
+        headIndex: loadedEntries.length - 1,
+      });
+
+      persistBoardRecord(restoredRecord);
+      setRecord(restoredRecord);
+      setDraftState(finalHeadState);
+      setViewingIndex(restoredRecord.headIndex);
+      setCoverVerifyNonce((n) => n + 1);
+      setLastSavedAt(Date.now());
+
+      if (parsed.settings) {
+        const nextSettings: BoardSettings = {
+          ...parsed.settings,
+          autoSaveToDrive: Boolean(
+            parsed.settings.autoSaveToDrive || settingsRef.current.autoSaveToDrive
+          ),
+          driveAutoSaveConfirmed: Boolean(
+            parsed.settings.driveAutoSaveConfirmed ||
+              settingsRef.current.driveAutoSaveConfirmed
+          ),
+        };
+        setSettings(nextSettings);
+        saveBoardSettings(nextSettings);
+        lastUploadedSignatureRef.current = buildCloudSyncSignature(
+          nextSettings,
+          restoredRecord
+        );
+      }
+
+      if (finalHeadState.vignettes.length > 0) {
+        void refreshDocCoversForVignettes(token, finalHeadState.vignettes, false);
+      }
+
+      setScanNotice(
+        `Paramètres JSON rechargés depuis « ${folderName} » (${finalHeadState.vignettes.length} fiche${
+          finalHeadState.vignettes.length > 1 ? 's' : ''
+        }).`
+      );
+      window.setTimeout(() => {
+        isApplyingCloudConfigRef.current = false;
+      }, 400);
+    } catch (err: unknown) {
+      isApplyingCloudConfigRef.current = false;
+      if (err instanceof DriveAuthExpiredError) {
+        clearCachedToken();
+        setAccessToken(null);
+        setAuthError(err.message);
+      } else {
+        setDriveSyncError(
+          err instanceof Error
+            ? err.message
+            : 'Erreur lors du chargement des paramètres depuis Google Drive.'
+        );
+      }
+    } finally {
+      setIsSyncingToDrive(false);
+    }
+  }, [accessToken, activeFolder, buildCloudSyncSignature, refreshDocCoversForVignettes]);
+
+  // Automatic debounced synchronization to Google Drive (`driveboard-parametres.json`)
+  useEffect(() => {
+    if (
+      !settings.autoSaveToDrive ||
+      !settings.driveAutoSaveConfirmed ||
+      !accessToken ||
+      !record ||
+      isTimeTraveling ||
+      isTransforming ||
+      driveNeedsWritePermission ||
+      isApplyingCloudConfigRef.current
+    ) {
+      return;
+    }
+
+    const signature = buildCloudSyncSignature(settings, record);
+    if (signature === lastUploadedSignatureRef.current) {
+      return;
+    }
+
+    if (driveAutoSaveTimerRef.current) {
+      window.clearTimeout(driveAutoSaveTimerRef.current);
+    }
+
+    driveAutoSaveTimerRef.current = window.setTimeout(() => {
+      void performDriveConfigSave(settings, record, draftStateRef.current, false);
+    }, 1800);
+
+    return () => {
+      if (driveAutoSaveTimerRef.current) {
+        window.clearTimeout(driveAutoSaveTimerRef.current);
+      }
+    };
+  }, [
+    settings,
+    record,
+    accessToken,
+    isTimeTraveling,
+    isTransforming,
+    driveNeedsWritePermission,
+    buildCloudSyncSignature,
+    performDriveConfigSave,
+  ]);
 
   // Animated Time-Travel Replay loop with configurable speed
   useEffect(() => {
@@ -1127,8 +1754,21 @@ export default function App() {
 
       const dxClient = e.clientX - active.startClientX;
       const dyClient = e.clientY - active.startClientY;
+      const distance = Math.hypot(dxClient, dyClient);
 
-      if (Math.hypot(dxClient, dyClient) > 2) {
+      if (
+        (active.type === 'pan' && (active.switchToSelectOnClick || active.switchToPanOnClick)) &&
+        !active.moved
+      ) {
+        if (distance <= 4) {
+          return;
+        }
+        active.moved = true;
+      } else if (active.type === 'marquee') {
+        if (distance > 6) {
+          active.moved = true;
+        }
+      } else if (distance > 2) {
         active.moved = true;
       }
 
@@ -1267,6 +1907,13 @@ export default function App() {
       setIsTransforming(false);
 
       if (active.type === 'marquee') {
+        if (!active.moved) {
+          setMarquee(null);
+          if (active.switchToPanOnClick) {
+            setToolMode('pan');
+          }
+          return;
+        }
         setMarquee((currentRect) => {
           if (currentRect) {
             const left = Math.min(currentRect.startX, currentRect.currentX);
@@ -1292,7 +1939,18 @@ export default function App() {
         return;
       }
 
-      if (!active.moved) return;
+      if (!active.moved) {
+        if (active.type === 'pan' && active.switchToSelectOnClick) {
+          setToolMode('select');
+        } else if (active.type === 'pan' && active.switchToPanOnClick) {
+          setSelectedVignetteIds([]);
+          setSelectedZoneId(null);
+          setSelectedStickyId(null);
+          setSelectedLinkIds([]);
+          setToolMode('pan');
+        }
+        return;
+      }
 
       const latest = draftStateRef.current;
 
@@ -1382,6 +2040,7 @@ export default function App() {
         startClientY: e.clientY,
         startViewport: { ...viewport },
         moved: false,
+        switchToPanOnClick: toolMode === 'select' && !spacePressed && !isMiddleMouse,
       };
       setIsTransforming(true);
       return;
@@ -1390,6 +2049,7 @@ export default function App() {
     setSelectedVignetteIds([]);
     setSelectedZoneId(null);
     setSelectedStickyId(null);
+    setSelectedLinkIds([]);
 
     if (isTimeTraveling) {
       interactionRef.current = {
@@ -1398,6 +2058,7 @@ export default function App() {
         startClientY: e.clientY,
         startViewport: { ...viewport },
         moved: false,
+        switchToPanOnClick: toolMode === 'select' && !spacePressed && !isMiddleMouse,
       };
       setIsTransforming(true);
       return;
@@ -1415,6 +2076,7 @@ export default function App() {
       startClientX: e.clientX,
       startClientY: e.clientY,
       moved: false,
+      switchToPanOnClick: toolMode === 'select' && !spacePressed && !isMiddleMouse,
     };
   };
 
@@ -1431,6 +2093,13 @@ export default function App() {
         setLinkingPointerPos(null);
       }
       return;
+    }
+    if (toolMode === 'pan' && !spacePressed) {
+      queueMicrotask(() => {
+        if (!interactionRef.current) {
+          setToolMode('select');
+        }
+      });
     }
     setSelectedZoneId(null);
     setSelectedStickyId(null);
@@ -1464,6 +2133,7 @@ export default function App() {
         startClientY: e.clientY,
         startViewport: { ...viewportRef.current },
         moved: false,
+        switchToSelectOnClick: toolMode === 'pan' && !spacePressed,
       };
       setIsTransforming(true);
       return;
@@ -1657,19 +2327,28 @@ export default function App() {
     commitBoardChange(next, `Arrière-plan — ${target.name}`, 'layout');
   };
 
-  const handleRemoveMissingVignette = (id: string) => {
+  const handleRemoveVignette = (id: string) => {
+    if (isTimeTraveling) return;
     const target = draftState.vignettes.find((v) => v.id === id);
     if (!target) return;
+    const nextDismissed = Array.from(
+      new Set([...(draftState.dismissedFileIds || []), id])
+    );
     const next: BoardSnapshotState = {
       ...draftState,
       vignettes: draftState.vignettes.filter((v) => v.id !== id),
+      links: (draftState.links || []).filter((l) => l.fromId !== id && l.toId !== id),
+      dismissedFileIds: nextDismissed,
     };
     setSelectedVignetteIds((prev) => prev.filter((item) => item !== id));
+    if (previewItem?.id === id) {
+      setPreviewItem(null);
+    }
     commitBoardChange(
       next,
-      `Vignette archivée — ${target.name}`,
+      `Fiche retirée — ${target.name}`,
       'element',
-      'Retirée du tableau actuel (conservée dans l’historique)'
+      'Retirée du tableau (le fichier Google Drive est conservé)'
     );
   };
 
@@ -1771,6 +2450,9 @@ export default function App() {
       const next: BoardSnapshotState = {
         ...draftState,
         vignettes: [...draftState.vignettes, newVignette],
+        dismissedFileIds: (draftState.dismissedFileIds || []).filter(
+          (id) => id !== file.id
+        ),
       };
       setSelectedVignetteIds([newVignette.id]);
       commitBoardChange(next, `Vignette ajoutée — ${file.name}`, 'element');
@@ -1819,9 +2501,13 @@ export default function App() {
         };
       });
 
+      const addedIdSet = new Set(addedVignettes.map((v) => v.id));
       const next: BoardSnapshotState = {
         ...draftState,
         vignettes: [...draftState.vignettes, ...addedVignettes],
+        dismissedFileIds: (draftState.dismissedFileIds || []).filter(
+          (id) => !addedIdSet.has(id)
+        ),
       };
       setSelectedVignetteIds(addedVignettes.map((v) => v.id));
       commitBoardChange(
@@ -1893,10 +2579,14 @@ export default function App() {
         };
       });
 
+      const newlyAddedSet = new Set(newlyAdded.map((v) => v.id));
       const next: BoardSnapshotState = {
         ...draftState,
         zones: [...draftState.zones, newZone],
         vignettes: [...draftState.vignettes, ...newlyAdded],
+        dismissedFileIds: (draftState.dismissedFileIds || []).filter(
+          (id) => !newlyAddedSet.has(id)
+        ),
       };
       setSelectedZoneId(newZone.id);
       setSelectedVignetteIds(newlyAdded.map((v) => v.id));
@@ -1990,10 +2680,14 @@ export default function App() {
         }
       });
 
+      const activeBoardIdSet = new Set(nextVignettes.map((v) => v.id));
       const next: BoardSnapshotState = {
         ...draftState,
         vignettes: nextVignettes,
         links: [...(draftState.links || []), ...newLinks],
+        dismissedFileIds: (draftState.dismissedFileIds || []).filter(
+          (id) => !activeBoardIdSet.has(id)
+        ),
       };
       commitBoardChange(
         next,
@@ -2063,11 +2757,15 @@ export default function App() {
         ],
       };
 
+      const activeBoardIdSet = new Set(nextVignettes.map((v) => v.id));
       const next: BoardSnapshotState = {
         ...draftState,
         vignettes: nextVignettes,
         storyboards: [...(draftState.storyboards || []), newStoryboard],
         activeStoryboardId: newStoryboard.id,
+        dismissedFileIds: (draftState.dismissedFileIds || []).filter(
+          (id) => !activeBoardIdSet.has(id)
+        ),
       };
       commitBoardChange(next, `Scénario créé pour ${folderName}`, 'storyboard');
       setIsStoryboardModalOpen(true);
@@ -2146,37 +2844,141 @@ export default function App() {
   };
 
   const handleImportHistoryJson = async (file: File) => {
+    setScanError(null);
+    setScanNotice(null);
+    setIsReplaying(false);
+
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text) as BoardStorageRecord;
-      if (!parsed || !Array.isArray(parsed.history) || parsed.history.length === 0) {
-        setScanError("Le fichier JSON sélectionné ne contient pas d'historique valide.");
-        return;
-      }
-      const importedHead = parsed.history[parsed.history.length - 1];
-      if (!importedHead?.state?.vignettes) {
-        setScanError("Structure d'historique invalide.");
+      const parsed = parseImportedBoardJson(text);
+
+      if (!parsed.ok) {
+        setScanError(parsed.error);
         return;
       }
 
-      setRecord((prev) => {
-        if (!prev) return prev;
-        const mergedHistory = [
-          ...prev.history,
-          ...parsed.history.map((h) => ({ ...h, id: generateId('imp') })),
-        ];
-        const updated: BoardStorageRecord = {
-          ...prev,
-          history: mergedHistory,
-          headIndex: mergedHistory.length - 1,
-        };
-        persistBoardRecord(updated);
-        setDraftState(cloneSnapshotState(importedHead.state));
-        setViewingIndex(updated.headIndex);
-        setLastSavedAt(Date.now());
-        return updated;
+      // If user imported a Storyboard bundle JSON into the History importer, import it cleanly
+      if (parsed.kind === 'storyboard-bundle') {
+        const added = handleImportStoryboardsAndLayers(
+          parsed.bundle.storyboards,
+          parsed.bundle.layers,
+          `Import JSON de ${parsed.bundle.storyboards.length} storyboard${
+            parsed.bundle.storyboards.length > 1 ? 's' : ''
+          }`
+        );
+        setScanNotice(
+          `Storyboards importés (+${added.length}${
+            parsed.bundle.layers?.length ? ` · ${parsed.bundle.layers.length} calques` : ''
+          })`
+        );
+        return;
+      }
+
+      const folderId = activeFolder?.id || TARGET_FOLDER_ID;
+      const folderName = activeFolder?.name || TARGET_FOLDER_NAME;
+      const ownerEmail =
+        activeFolder?.owners?.[0]?.emailAddress || TARGET_ACCOUNT_EMAIL;
+
+      const baseRecord: BoardStorageRecord =
+        record ||
+        loadBoardRecord(
+          buildSourceStorageKey('exclusive-folder', folderId),
+          'exclusive-folder',
+          folderId,
+          folderName,
+          ownerEmail
+        );
+
+      let finalHeadState = cloneSnapshotState(parsed.headState);
+      let coversVerifiedCount = 0;
+      let coversUpdatedCount = 0;
+
+      // Immediately verify and refresh cover images against live Google Drive documents
+      const token = getAccessToken() || accessToken;
+      if (token && finalHeadState.vignettes.length > 0) {
+        setIsScanning(true);
+        try {
+          const verifiedMap = await verifyDriveFilesCoverMetadata(
+            token,
+            [],
+            finalHeadState.vignettes
+          );
+          const synced = syncDriveFilesMetadataIntoState(
+            finalHeadState,
+            Array.from(verifiedMap.values())
+          );
+          finalHeadState = synced.nextState;
+          coversVerifiedCount = synced.verifiedCount;
+          coversUpdatedCount = synced.coversUpdatedCount;
+        } catch (err: unknown) {
+          if (err instanceof DriveAuthExpiredError) {
+            clearCachedToken();
+            setAccessToken(null);
+            setAuthError(err.message);
+          }
+        } finally {
+          setIsScanning(false);
+        }
+      }
+
+      const importedEntries = parsed.entries.map((entry, idx) =>
+        idx === parsed.entries.length - 1
+          ? {
+              ...entry,
+              vignetteCount: finalHeadState.vignettes.length,
+              state: cloneSnapshotState(finalHeadState),
+            }
+          : entry
+      );
+
+      const mergedRecord = pruneBoardRecord({
+        ...baseRecord,
+        lastScanAt: coversVerifiedCount > 0 ? Date.now() : baseRecord.lastScanAt,
+        history: [...baseRecord.history, ...importedEntries],
+        headIndex: baseRecord.history.length + importedEntries.length - 1,
       });
-      setScanNotice(`Historique importé (+${parsed.history.length} états)`);
+
+      persistBoardRecord(mergedRecord);
+      setRecord(mergedRecord);
+      setDraftState(finalHeadState);
+      setViewingIndex(mergedRecord.headIndex);
+      setCoverVerifyNonce((n) => n + 1);
+      setLastSavedAt(Date.now());
+      setSelectedVignetteIds([]);
+      setSelectedZoneId(null);
+      setSelectedStickyId(null);
+
+      if (parsed.settings) {
+        const mergedSettings: BoardSettings = {
+          ...parsed.settings,
+          autoSaveToDrive: Boolean(
+            settingsRef.current.autoSaveToDrive && settingsRef.current.driveAutoSaveConfirmed
+          ),
+          driveAutoSaveConfirmed: Boolean(settingsRef.current.driveAutoSaveConfirmed),
+        };
+        handleUpdateSettings(mergedSettings);
+      }
+
+      if (token && finalHeadState.vignettes.length > 0) {
+        void refreshDocCoversForVignettes(token, finalHeadState.vignettes, false);
+      }
+
+      const coverMsg =
+        coversVerifiedCount > 0
+          ? ` · ${coversVerifiedCount} couverture${
+              coversVerifiedCount > 1 ? 's' : ''
+            } vérifiée${coversVerifiedCount > 1 ? 's' : ''}${
+              coversUpdatedCount > 0 ? ` (${coversUpdatedCount} actualisée${coversUpdatedCount > 1 ? 's' : ''})` : ''
+            }`
+          : '';
+
+      setScanNotice(
+        `JSON importé (+${importedEntries.length} état${
+          importedEntries.length > 1 ? 's' : ''
+        }, ${finalHeadState.vignettes.length} fiche${
+          finalHeadState.vignettes.length > 1 ? 's' : ''
+        })${coverMsg}`
+      );
     } catch {
       setScanError("Impossible de lire ce fichier d'historique JSON.");
     }
@@ -2510,6 +3312,43 @@ function isDarkHex(hex: string): boolean {
             <span className="hidden md:inline">Sous-dossiers</span>
           </button>
 
+          {/* Sauvegarde JSON automatique sur Google Drive (« play ») */}
+          <button
+            type="button"
+            disabled={isSyncingToDrive}
+            onClick={() => {
+              if (settings.autoSaveToDrive && settings.driveAutoSaveConfirmed) {
+                handleRequestSaveNowToDrive();
+              } else {
+                handleRequestToggleAutoSaveToDrive(true);
+              }
+            }}
+            title={
+              settings.autoSaveToDrive && settings.driveAutoSaveConfirmed
+                ? `Sauvegarde automatique JSON active dans « ${TARGET_FOLDER_NAME} » (cliquer pour sauvegarder maintenant)`
+                : `Activer la sauvegarde automatique JSON dans le répertoire « ${TARGET_FOLDER_NAME} »`
+            }
+            aria-label="Sauvegarde JSON Google Drive"
+            className={`h-9 px-2.5 rounded-lg border transition-colors flex items-center gap-1.5 text-xs font-semibold min-h-[44px] disabled:opacity-60 ${
+              settings.autoSaveToDrive && settings.driveAutoSaveConfirmed
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100/80'
+                : 'border-slate-200 hover:bg-slate-50 text-slate-700 hover:text-slate-950'
+            }`}
+          >
+            {settings.autoSaveToDrive && settings.driveAutoSaveConfirmed ? (
+              <CloudCheck className={`w-4 h-4 text-emerald-600 ${isSyncingToDrive ? 'animate-pulse' : ''}`} />
+            ) : (
+              <CloudUpload className="w-4 h-4 text-blue-600" />
+            )}
+            <span className="hidden lg:inline">
+              {isSyncingToDrive
+                ? 'Sync...'
+                : settings.autoSaveToDrive && settings.driveAutoSaveConfirmed
+                ? 'Auto JSON'
+                : 'Sauv. Drive'}
+            </span>
+          </button>
+
           {/* Settings Menu Trigger */}
           <button
             type="button"
@@ -2739,6 +3578,40 @@ function isDarkHex(hex: string): boolean {
           >
             Basculer sur {TARGET_ACCOUNT_EMAIL}
           </button>
+        </div>
+      )}
+
+      {/* Write Permission Banner if user session still has readonly scope */}
+      {driveNeedsWritePermission && (
+        <div
+          className={`bg-amber-50 border-b border-amber-200 px-4 py-2 flex items-center justify-between gap-3 text-xs text-amber-950 z-30 shrink-0 retractable-top ${
+            effectiveBordersHidden ? 'is-retracted' : ''
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span className="truncate">
+              Autorisez l'accès en écriture Google Drive pour enregistrer automatiquement{' '}
+              <code className="font-mono">{DRIVE_CONFIG_FILENAME}</code> dans « {TARGET_FOLDER_NAME} ».
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleGrantDriveWritePermission}
+              className="min-h-[36px] px-3 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold whitespace-nowrap transition-colors"
+            >
+              Autoriser l'écriture
+            </button>
+            <button
+              type="button"
+              onClick={() => setDriveNeedsWritePermission(false)}
+              aria-label="Fermer l'alerte"
+              className="p-1.5 rounded text-amber-700 hover:bg-amber-100"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -3187,7 +4060,12 @@ function isDarkHex(hex: string): boolean {
             linkingSourceId={linkingSourceId}
             linkingPointerPos={linkingPointerPos}
             zoom={viewport.zoom}
-            onSelectLink={(id) => setSelectedLinkIds([id])}
+            onSelectLink={(id) => {
+              if (toolMode === 'pan' && !spacePressed) {
+                setToolMode('select');
+              }
+              setSelectedLinkIds([id]);
+            }}
             onUpdateLink={handleUpdateLink}
             onDeleteLink={handleDeleteLink}
           />
@@ -3204,6 +4082,13 @@ function isDarkHex(hex: string): boolean {
                 isTransforming={isTransforming}
                 dimmed={Boolean(activePlayingStoryboard && activeSceneItemIds && !activeSceneItemIds.has(zone.id))}
                 onSelect={(id) => {
+                  if (toolMode === 'pan' && !spacePressed) {
+                    queueMicrotask(() => {
+                      if (!interactionRef.current) {
+                        setToolMode('select');
+                      }
+                    });
+                  }
                   setSelectedZoneId(id);
                   setSelectedVignetteIds([]);
                   setSelectedStickyId(null);
@@ -3216,6 +4101,7 @@ function isDarkHex(hex: string): boolean {
                       startClientY: e.clientY,
                       startViewport: { ...viewportRef.current },
                       moved: false,
+                      switchToSelectOnClick: toolMode === 'pan' && !spacePressed,
                     };
                     setIsTransforming(true);
                     return;
@@ -3299,6 +4185,8 @@ function isDarkHex(hex: string): boolean {
                 isDraggingOrTransforming={isTransforming}
                 zoom={viewport.zoom}
                 accessToken={accessToken}
+                coverVerifyNonce={coverVerifyNonce}
+                extractedCover={extractedCoversById[vignette.id] || null}
                 dimmed={Boolean(activePlayingStoryboard && activeSceneItemIds && !activeSceneItemIds.has(vignette.id))}
                 onSelect={handleSelectVignette}
                 onStartDrag={handleStartDragVignette}
@@ -3311,7 +4199,7 @@ function isDarkHex(hex: string): boolean {
                 onResetRotation={handleResetVignetteRotation}
                 onBringToFront={handleBringVignetteToFront}
                 onSendToBack={handleSendVignetteToBack}
-                onRemoveMissing={handleRemoveMissingVignette}
+                onRemove={handleRemoveVignette}
               />
             ))}
 
@@ -3327,6 +4215,13 @@ function isDarkHex(hex: string): boolean {
                 isTransforming={isTransforming}
                 dimmed={Boolean(activePlayingStoryboard && activeSceneItemIds && !activeSceneItemIds.has(sticky.id))}
                 onSelect={(id) => {
+                  if (toolMode === 'pan' && !spacePressed) {
+                    queueMicrotask(() => {
+                      if (!interactionRef.current) {
+                        setToolMode('select');
+                      }
+                    });
+                  }
                   setSelectedStickyId(id);
                   setSelectedVignetteIds([]);
                   setSelectedZoneId(null);
@@ -3339,6 +4234,7 @@ function isDarkHex(hex: string): boolean {
                       startClientY: e.clientY,
                       startViewport: { ...viewportRef.current },
                       moved: false,
+                      switchToSelectOnClick: toolMode === 'pan' && !spacePressed,
                     };
                     setIsTransforming(true);
                     return;
@@ -3463,6 +4359,7 @@ function isDarkHex(hex: string): boolean {
         onCreateZoneForFolder={handleCreateZoneForFolder}
         onCreateMindMapBranchForFolder={handleCreateMindMapBranchForFolder}
         onCreateStoryboardForFolder={handleCreateStoryboardForFolder}
+        onSyncScannedFiles={handleSyncScannedDriveFiles}
         onFocusVignette={focusItemOnCanvas}
         onPreviewItem={(file) => {
           const fakeVignette: VignetteItem = {
@@ -3530,6 +4427,7 @@ function isDarkHex(hex: string): boolean {
         currentViewport={viewport}
         onSaveStoryboards={handleSaveStoryboards}
         onSaveLayers={handleSaveLayers}
+        onImportBundle={handleImportStoryboardsAndLayers}
         onStartPlayback={handleStartStoryboardPlayback}
         onFocusViewport={(vp) => setViewport(vp)}
       />
@@ -3547,11 +4445,33 @@ function isDarkHex(hex: string): boolean {
         isOpen={isSettingsModalOpen}
         settings={settings}
         isFullscreen={isFullscreen}
+        driveConfigMeta={driveConfigMeta}
+        isSyncingToDrive={isSyncingToDrive}
+        driveSyncError={driveSyncError}
+        driveNeedsWritePermission={driveNeedsWritePermission}
+        lastDriveSyncAt={lastDriveSyncAt}
         onClose={() => setIsSettingsModalOpen(false)}
         onUpdateSettings={handleUpdateSettings}
         onToggleFullscreen={toggleFullscreen}
         onResetBoardLayout={() => handleAutoArrange('grid')}
         onOpenBackgroundModal={() => setIsBackgroundModalOpen(true)}
+        onRequestToggleAutoSaveToDrive={handleRequestToggleAutoSaveToDrive}
+        onRequestSaveNowToDrive={handleRequestSaveNowToDrive}
+        onLoadFromDriveConfig={handleLoadFromDriveConfig}
+        onGrantDriveWritePermission={handleGrantDriveWritePermission}
+      />
+
+      {/* Explicit Confirmation Modal before writing JSON config to Google Drive */}
+      <DriveSaveConfirmModal
+        mode={driveConfirmMode}
+        hasExistingRemoteFile={Boolean(driveConfigMeta)}
+        vignetteCount={draftState.vignettes.length}
+        layerCount={(draftState.layers || [DEFAULT_LAYER]).length}
+        storyboardCount={(draftState.storyboards || []).length}
+        linkCount={(draftState.links || []).length}
+        isBusy={isSyncingToDrive}
+        onConfirm={handleConfirmDriveSave}
+        onCancel={() => setDriveConfirmMode(null)}
       />
 
       {/* Whiteboard Background Color, Pattern & Wallpaper Customizer Modal */}

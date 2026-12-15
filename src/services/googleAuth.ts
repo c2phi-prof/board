@@ -9,7 +9,10 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import { TARGET_ACCOUNT_EMAIL } from '../types/board';
 
-export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
+export const DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive',
+];
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -17,10 +20,30 @@ export const auth = getAuth(app);
 // Tab-level session storage key to retain token across page reloads during the same tab session
 const SESSION_TOKEN_KEY = 'driveboard_gdrive_access_token';
 const SESSION_TIMESTAMP_KEY = 'driveboard_gdrive_token_ts';
+const SESSION_SCOPE_KEY = 'driveboard_gdrive_token_scopes';
+const CURRENT_SCOPE_SIGNATURE = DRIVE_SCOPES.join(' ');
 const TOKEN_TTL_MS = 50 * 60 * 1000; // 50 minutes (Google OAuth tokens expire at 60 mins)
 
 let cachedAccessToken: string | null = null;
+let cachedScopeSignature: string | null = null;
 let isSigningIn = false;
+
+export function hasDriveWriteScope(): boolean {
+  if (cachedScopeSignature) {
+    return cachedScopeSignature.includes('https://www.googleapis.com/auth/drive ') ||
+      cachedScopeSignature.endsWith('https://www.googleapis.com/auth/drive');
+  }
+  try {
+    const stored = sessionStorage.getItem(SESSION_SCOPE_KEY);
+    if (!stored) return false;
+    return (
+      stored.includes('https://www.googleapis.com/auth/drive ') ||
+      stored.endsWith('https://www.googleapis.com/auth/drive')
+    );
+  } catch {
+    return false;
+  }
+}
 
 export function getStoredAccessToken(): string | null {
   try {
@@ -38,10 +61,11 @@ export function getStoredAccessToken(): string | null {
   }
 }
 
-export function setStoredAccessToken(token: string): void {
+export function setStoredAccessToken(token: string, scopeSignature = CURRENT_SCOPE_SIGNATURE): void {
   try {
     sessionStorage.setItem(SESSION_TOKEN_KEY, token);
     sessionStorage.setItem(SESSION_TIMESTAMP_KEY, Date.now().toString());
+    sessionStorage.setItem(SESSION_SCOPE_KEY, scopeSignature);
   } catch {
     // sessionStorage could be unavailable in strict private modes
   }
@@ -51,6 +75,7 @@ export function clearStoredToken(): void {
   try {
     sessionStorage.removeItem(SESSION_TOKEN_KEY);
     sessionStorage.removeItem(SESSION_TIMESTAMP_KEY);
+    sessionStorage.removeItem(SESSION_SCOPE_KEY);
   } catch {
     // ignore
   }
@@ -58,14 +83,19 @@ export function clearStoredToken(): void {
 
 function createProvider(
   forceAccountSelect = false,
-  emailHint = TARGET_ACCOUNT_EMAIL
+  emailHint = TARGET_ACCOUNT_EMAIL,
+  forceConsent = false
 ): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
   for (const scope of DRIVE_SCOPES) {
     provider.addScope(scope);
   }
   const customParams: Record<string, string> = {};
-  if (forceAccountSelect) {
+  if (forceConsent && forceAccountSelect) {
+    customParams.prompt = 'select_account consent';
+  } else if (forceConsent) {
+    customParams.prompt = 'consent';
+  } else if (forceAccountSelect) {
     customParams.prompt = 'select_account';
   }
   if (emailHint) {
@@ -89,11 +119,13 @@ export function initAuth(
         onAuthSuccess?.(user, token);
       } else if (!isSigningIn) {
         cachedAccessToken = null;
+        cachedScopeSignature = null;
         onAuthFailure?.(user);
       }
     } else {
       clearStoredToken();
       cachedAccessToken = null;
+      cachedScopeSignature = null;
       onAuthFailure?.(null);
     }
   });
@@ -101,11 +133,12 @@ export function initAuth(
 
 export async function googleSignIn(
   forceAccountSelect = false,
-  emailHint = TARGET_ACCOUNT_EMAIL
+  emailHint = TARGET_ACCOUNT_EMAIL,
+  forceConsent = false
 ): Promise<{ user: User; accessToken: string }> {
   try {
     isSigningIn = true;
-    const provider = createProvider(forceAccountSelect, emailHint);
+    const provider = createProvider(forceAccountSelect, emailHint, forceConsent);
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
@@ -114,7 +147,8 @@ export async function googleSignIn(
       );
     }
     cachedAccessToken = credential.accessToken;
-    setStoredAccessToken(cachedAccessToken);
+    cachedScopeSignature = CURRENT_SCOPE_SIGNATURE;
+    setStoredAccessToken(cachedAccessToken, CURRENT_SCOPE_SIGNATURE);
     return {
       user: result.user,
       accessToken: cachedAccessToken,

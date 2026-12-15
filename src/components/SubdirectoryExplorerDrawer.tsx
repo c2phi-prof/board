@@ -88,6 +88,7 @@ interface SubdirectoryExplorerDrawerProps {
     folderName: string,
     files: DriveFileItem[]
   ) => void;
+  onSyncScannedFiles?: (files: DriveFileItem[]) => void;
   onFocusVignette: (id: string) => void;
   onPreviewItem: (file: DriveFileItem) => void;
 }
@@ -112,6 +113,7 @@ export const SubdirectoryExplorerDrawer: React.FC<SubdirectoryExplorerDrawerProp
   onCreateZoneForFolder,
   onCreateMindMapBranchForFolder,
   onCreateStoryboardForFolder,
+  onSyncScannedFiles,
   onFocusVignette,
   onPreviewItem,
 }) => {
@@ -142,6 +144,10 @@ export const SubdirectoryExplorerDrawer: React.FC<SubdirectoryExplorerDrawerProp
     layers[0]?.id || DEFAULT_LAYER.id
   );
   const [notification, setNotification] = useState<string | null>(null);
+  const onSyncScannedFilesRef = React.useRef(onSyncScannedFiles);
+  useEffect(() => {
+    onSyncScannedFilesRef.current = onSyncScannedFiles;
+  }, [onSyncScannedFiles]);
 
   // Set of IDs already on whiteboard
   const existingIdSet = useMemo(() => {
@@ -163,6 +169,7 @@ export const SubdirectoryExplorerDrawer: React.FC<SubdirectoryExplorerDrawerProp
       try {
         const result = await scanSubdirectoryContents(accessToken, folderId);
         setFolderData(result);
+        onSyncScannedFilesRef.current?.([...result.files, ...result.subfolders]);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Impossible de lire ce sous-dossier.';
         setError(msg);
@@ -188,8 +195,9 @@ export const SubdirectoryExplorerDrawer: React.FC<SubdirectoryExplorerDrawerProp
     try {
       const deep = await scanRecursiveSubdirectories(accessToken, rootFolderId, 3);
       setDeepData(deep);
+      onSyncScannedFilesRef.current?.(deep.flatFiles);
       showNotice(
-        `Scan récursif terminé : ${deep.foldersCount} sous-dossiers et ${deep.filesCount} documents trouvés.`
+        `Scan récursif terminé : ${deep.foldersCount} sous-dossiers et ${deep.filesCount} documents vérifiés.`
       );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Erreur lors du scan récursif.';
@@ -870,6 +878,7 @@ export const SubdirectoryExplorerDrawer: React.FC<SubdirectoryExplorerDrawerProp
                             <img
                               src={file.thumbnailLink}
                               alt=""
+                              referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
                             />
                           ) : (
@@ -1058,8 +1067,17 @@ export const SubdirectoryExplorerDrawer: React.FC<SubdirectoryExplorerDrawerProp
                           )}
                         </button>
 
-                        <div className="w-7 h-7 rounded bg-slate-100 flex items-center justify-center shrink-0">
-                          {renderItemIcon(file.mimeType)}
+                        <div className="w-7 h-7 rounded bg-slate-100 flex items-center justify-center overflow-hidden shrink-0">
+                          {file.thumbnailLink ? (
+                            <img
+                              src={file.thumbnailLink}
+                              alt=""
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            renderItemIcon(file.mimeType)
+                          )}
                         </div>
 
                         <div className="min-w-0 flex-1">
